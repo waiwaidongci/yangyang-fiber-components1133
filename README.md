@@ -41,6 +41,40 @@ curl --fail http://127.0.0.1:18235/api/auth/login \
 
 后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
 
+## 班次复扫排班（方向分组与名额）
+
+每个班次对同批料包的复扫名额有限。成功解混结果的每条记录现在带五个波段的**有符号残差** `residual_vector`（`观测 − 重构`，与 `residual_magnitude` 幅度）。排班规则在 `backend/src/domain/rescan.py`：
+
+1. **方向分组**：残差向量归一化为带符号方向（保留各波段正负号）；两袋方向夹角 ≤ `angle_tolerance_degrees`（默认 15°）即连边，阈值图的连通分量即为一组，允许夹角关系链式传递。零残差袋没有方向，不进组、不计覆盖，也不会被新选入。
+2. **名额择优**：在 `quota` 内先让被覆盖的组数最多；覆盖组数相同时，让入选袋的残差幅度之和最大（每组先取最强代表，余位按幅度全局补选，并列按袋号确定性排序）。
+3. **换新解混结果重算**：对同一 `shift_id` 用新的成功 `run_id` 再提交 `POST /api/shift-rescans/plans` 即生成下一版本安排；旧版本置为 `superseded`、其未开扫派单置为 `revoked`。已确认开扫的袋作为 `carried` 派单带入新版本，继续做、照扣名额；覆盖一律按新分组计算。
+4. **改派与开扫并发**：重算/撤销与开扫按班次行锁串行化。先提交的开扫保留（其台账行与开扫时的原分组快照挂在新版本的 carried 派单上）；已撤/已取代安排上的开扫返回 `409 arrangement_withdrawn`，不写台账、不扣名额；同一 `Idempotency-Key`、同一 assignment 或同一袋的重试返回原开扫记录（响应 `reused=true`，首次为 201、重放为 200），数据库另有 `(shift_id, bag_id)` 与 `(shift_id, idempotency_key)` 唯一约束兜底。
+5. **工位回读**：`GET /api/shift-rescans/plans/current?shift_id=` 回读当班最新安排，每个已开扫袋内嵌 `original_group`（开扫时刻的分组快照）；`GET /api/shift-rescans/plans/{plan_id}` 回读任一版本的完整分组，`GET /api/shift-rescans/scan-starts/{start_id}` 回读单次开扫及其原分组。
+
+```bash
+# 分析员依据某次成功 run 生成/重算当班安排（同一 shift_id 每次提交产生新版本）
+curl --fail http://127.0.0.1:18235/api/shift-rescans/plans \
+  -H "Authorization: Bearer <analyst-token>" -H 'Content-Type: application/json' \
+  -d '{"shift_id":"2026-12-01-day","run_id":"<run-uuid>","quota":12,"angle_tolerance_degrees":15}'
+
+# 工位回读当班安排（含已开扫袋的开扫时原分组）
+curl --fail "http://127.0.0.1:18235/api/shift-rescans/plans/current?shift_id=2026-12-01-day" \
+  -H "Authorization: Bearer <token>"
+
+# 确认开扫；重试携带同一 Idempotency-Key 不会重复扣名额
+curl --fail -X POST \
+  "http://127.0.0.1:18235/api/shift-rescans/assignments/<assignment-uuid>/start" \
+  -H "Authorization: Bearer <analyst-token>" -H 'Idempotency-Key: scan-20261201-001' \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 撤销当前安排（已开扫的袋继续保留）；回读班次名额与开扫记录
+curl --fail -X POST "http://127.0.0.1:18235/api/shift-rescans/plans/<plan-uuid>/revoke" \
+  -H "Authorization: Bearer <analyst-token>"
+curl --fail "http://127.0.0.1:18235/api/shift-rescans/shifts/2026-12-01-day" -H "Authorization: Bearer <token>"
+```
+
+排班写操作需要 analyst 角色，读接口任意已登录角色。表结构见 `backend/migrations/003_shift_rescans.sql`，事务与锁顺序见 `backend/src/services/shift_rescans.py`。规则与并发测试在 `backend/tests/test_rescan_domain.py`（纯 numpy）和 `backend/tests/test_rescan_flow.py`（真实 PostgreSQL，不可达时自动跳过）；在 `backend/` 下安装 `requirements.txt` 后执行 `python -m pytest tests -q` 即可运行。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -57,8 +91,8 @@ curl --fail http://127.0.0.1:18235/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本；`rescan.py` 实现残差方向分组与名额择优。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；班次复扫对应 `shift_rescans` 同名四件套与 `migrations/003_shift_rescans.sql`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 

@@ -14,14 +14,21 @@ def evaluate(rows, params):
         raise ValueError("At least one reference spectrum must have positive reflectance.")
     factor = NMF(n_components=params.components, init="nndsvda", max_iter=1600, tol=1e-4, random_state=14)
     contribution = factor.fit_transform(spectra)
-    residual = np.linalg.norm(spectra - contribution @ factor.components_, axis=1)
+    # Signed per-band reconstruction residual (observed minus reconstructed).
+    residual_vectors = spectra - contribution @ factor.components_
+    residual = np.linalg.norm(residual_vectors, axis=1)
     basis_norms = factor.components_.sum(axis=1)
     scaled_weights = contribution * basis_norms
     relative_weights = scaled_weights / np.maximum(scaled_weights.sum(axis=1, keepdims=True), 1e-12)
     records = []
     cutoff = max(0.02, float(np.quantile(residual, 0.95)))
-    for row, diff, weights in zip(rows, residual, relative_weights):
-        record = {"id": row["id"], "spectral_residual": number(diff)}
+    for row, diff_vector, diff, weights in zip(rows, residual_vectors, residual, relative_weights):
+        record = {
+            "id": row["id"],
+            "spectral_residual": number(diff),
+            "residual_magnitude": number(diff),
+            "residual_vector": [number(component) for component in diff_vector],
+        }
         record.update({f"weight_{idx}": number(weight) for idx, weight in enumerate(weights, 1)})
         records.append({**record, "review": bool(diff > cutoff)})
     return {
